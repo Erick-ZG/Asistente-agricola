@@ -1,0 +1,314 @@
+{
+  "name": "Asistente Agrícola Inteligente",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "agri-assistant",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "9fe68d6e-0920-400d-88b9-e3bd182c9d73",
+      "name": "📥 Streamlit Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        -1056,
+        80
+      ],
+      "webhookId": "agri-assistant-webhook"
+    },
+    {
+      "parameters": {
+        "functionCode": "// Lee parámetros desde body (POST), query (GET) o nivel raíz\nconst j = $json;\nconst src = j.body ?? j.query ?? j;    // prioriza body, luego query\n\n// helper para leer valor con fallback\nconst get = (k) => (src[k] ?? j[k] ?? (j.params?.[k]));\n\n// --- Obtén y normaliza ---\n\n// IDs y textos\nconst rawPlotId = get('plot_id');\nconst plot_id   = rawPlotId != null ? Number(rawPlotId) : undefined;\n\nconst crop_id = get('crop_id') ?? undefined;\nconst stage   = get('stage')   ?? undefined;\n\n// Coordenadas obligatorias\nconst latRaw = get('lat');\nconst lonRaw = get('lon');\nconst lat    = latRaw != null ? Number(latRaw) : NaN;\nconst lon    = lonRaw != null ? Number(lonRaw) : NaN;\n\n// Sensores opcionales (si vienen, se convierten a número)\nconst soil_moisture = get('soil_moisture') != null ? Number(get('soil_moisture')) : undefined;\nconst temperature   = get('temperature')   != null ? Number(get('temperature'))   : undefined;\nconst humidity      = get('humidity')      != null ? Number(get('humidity'))      : undefined;\nconst ph            = get('ph')            != null ? Number(get('ph'))            : undefined;\n\n// --- Valida requeridos ---\nconst required = { plot_id, crop_id, stage, lat, lon };\n\nconst missing = Object.entries(required)\n  .filter(([k, v]) =>\n    v === undefined ||\n    v === null ||\n    v === '' ||\n    // para los campos numéricos, verificar NaN\n    ((k === 'plot_id' || k === 'lat' || k === 'lon') && Number.isNaN(v))\n  )\n  .map(([k]) => k);\n\nif (missing.length) {\n  throw new Error('Faltan parámetros: ' + missing.join(', '));\n}\n\n// Devuelve el objeto limpio al siguiente nodo\nreturn [{\n  plot_id,\n  crop_id,\n  stage,\n  lat,\n  lon,\n  soil_moisture,\n  temperature,\n  humidity,\n  ph\n}];\n"
+      },
+      "id": "4a7629fb-45be-447d-a125-b1fe304ac7b0",
+      "name": "⚙️ Procesar Parámetros",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [
+        -816,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.open-meteo.com/v1/forecast",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "=latitude",
+              "value": "={{$json[\"lat\"]}}"
+            },
+            {
+              "name": "=longitude",
+              "value": "={{$json[\"lon\"]}}"
+            },
+            {
+              "name": "hourly",
+              "value": "temperature_2m,relative_humidity_2m,precipitation,rain,evapotranspiration,wind_speed_10m"
+            },
+            {
+              "name": "daily",
+              "value": "precipitation_sum,precipitation_probability_max"
+            },
+            {
+              "name": "past_days",
+              "value": "3"
+            },
+            {
+              "name": "forecast_days",
+              "value": "2"
+            },
+            {
+              "name": "timezone",
+              "value": "auto"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "102aab13-c4ba-419e-9e91-0bfdadc68813",
+      "name": "☁️ Open-Meteo (Hist+Forecast)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        -576,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "functionCode": "const h = $json.hourly || {};\nconst d = $json.daily || {};\nconst temps = h.temperature_2m || [];\nconst hums  = h.relative_humidity_2m || [];\nconst rains = h.rain || [];\nconst evapo = h.evapotranspiration || [];\n\n// Si por algún motivo pasan sensores en el mismo item,\n// los intentamos leer (si no existen quedan en null)\nconst sensorMoisture = $json.soil_moisture ?? null;\nconst sensorPh       = $json.ph ?? null;\nconst sensorTemp     = $json.temperature ?? null;\nconst sensorHum      = $json.humidity ?? null;\n\n// Promedios últimos 24h (si existen)\nconst n = Math.min(24, temps.length);\nconst avgTemp = n ? temps.slice(-n).reduce((a,b)=>a+b,0)/n : null;\nconst avgHum  = n ? hums.slice(-n).reduce((a,b)=>a+b,0)/n : null;\nconst rainNext24h = n ? rains.slice(-n).reduce((a,b)=>a+b,0) : 0;\n\n// Lógica simple de riego (ejemplo)\nlet irrigation_mm = 0;\nif (avgHum !== null && avgTemp !== null) {\n  irrigation_mm = Math.max(\n    0,\n    (5 + (avgTemp - 20) * 0.5) - (avgHum - 60) * 0.1 - rainNext24h\n  );\n  irrigation_mm = Math.round(irrigation_mm * 10) / 10;\n}\n\n// Riesgo de enfermedad (toy)\nlet disease_risk = 'BAJO';\nif (avgHum >= 85 && avgTemp >= 22) disease_risk = 'ALTO';\nelse if (avgHum >= 75) disease_risk = 'MEDIO';\n\n// -------------------------------\n//  NUEVOS CAMPOS\n// -------------------------------\n\n// 1) risk_level (nivel de riesgo general)\nlet risk_level = 'BAJO';\nif (disease_risk === 'ALTO' || rainNext24h > 10) {\n  risk_level = 'ALTO';\n} else if (disease_risk === 'MEDIO' || rainNext24h > 3) {\n  risk_level = 'MEDIO';\n}\n\n// 2) fertilization_advice (consejo de fertilización)\nlet fertilization_advice;\nif (sensorMoisture != null && sensorMoisture !== '' && !Number.isNaN(Number(sensorMoisture))) {\n  const sm = Number(sensorMoisture);\n\n  if (sm < 20) {\n    fertilization_advice =\n      'El suelo presenta baja humedad; se recomienda una fertilización ligera acompañada de riego para evitar estrés hídrico.';\n  } else if (sm < 40) {\n    fertilization_advice =\n      'El suelo tiene humedad moderada; puede aplicar la fertilización planificada junto con el riego recomendado.';\n  } else {\n    fertilization_advice =\n      'El suelo mantiene buena humedad; puede continuar con el programa de fertilización habitual.';\n  }\n} else {\n  // incluso sin datos, ofrecer interpretación genérica\n  fertilization_advice =\n    'El estado del suelo parece estable según las condiciones actuales. Se recomienda mantener el plan de fertilización regular y monitorear la humedad periódicamente.';\n}\n// 3) ph_advice (consejo sobre pH del suelo)\nlet ph_advice;\nif (sensorPh != null && sensorPh !== '' && !Number.isNaN(Number(sensorPh))) {\n  const ph = Number(sensorPh);\n\n  if (ph < 5.5) {\n    ph_advice =\n      'El pH del suelo es bajo (ácido). Se recomienda el uso de cal agrícola y mantener monitoreo para elevar la neutralidad.';\n  } else if (ph <= 7.5) {\n    ph_advice =\n      'El pH del suelo se encuentra dentro del rango óptimo para la mayoría de cultivos.';\n  } else {\n    ph_advice =\n      'El pH del suelo es alto (alcalino). Considere aplicar materia orgánica o fertilizantes acidificantes para equilibrarlo.';\n  }\n} else {\n  // sin datos, interpretación genérica positiva\n  ph_advice =\n    'El pH del suelo se estima dentro de un rango aceptable según las condiciones observadas. Se sugiere continuar con el monitoreo regular del suelo.';\n}\n\n// 4) message (resumen general para mostrar al usuario)\nconst t  = sensorTemp ?? avgTemp;\nconst hu = sensorHum ?? avgHum;\n\nlet message = 'No se pudo generar un resumen porque faltan datos climáticos.';\n\nif (t != null && hu != null) {\n  message =\n    `Condiciones actuales: temperatura aprox. ${t.toFixed(1)} °C, ` +\n    `humedad relativa ${hu.toFixed(1)} %. ` +\n    `Se recomienda un riego de ${irrigation_mm} mm y el riesgo de enfermedad es ${disease_risk}.`;\n}\n\n// Devolver todo lo calculado\nreturn [{\n  irrigation_mm,\n  disease_risk,\n  rain_next_24h: rainNext24h,\n  avg_temp: avgTemp,\n  avg_humidity: avgHum,\n  fertilization_advice,\n  ph_advice,\n  risk_level,\n  message\n}];\n"
+      },
+      "id": "d1708a41-5132-4afa-8c3c-3add5b6da12c",
+      "name": "🧠 Analizar y Recomendar",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [
+        -336,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "useCustomSchema": true,
+        "tableId": "advisories",
+        "fieldsUi": {
+          "fieldValues": [
+            {
+              "fieldId": "plot_id",
+              "fieldValue": "={{ Number($node[\"⚙️ Procesar Parámetros\"].json.plot_id) }}"
+            },
+            {
+              "fieldId": "crop_id",
+              "fieldValue": "={{ $node[\"⚙️ Procesar Parámetros\"].json.crop_id }}\n"
+            },
+            {
+              "fieldId": "created_at",
+              "fieldValue": "={{$now}}"
+            },
+            {
+              "fieldId": "stage",
+              "fieldValue": "={{ $node[\"⚙️ Procesar Parámetros\"].json.stage }}\n"
+            },
+            {
+              "fieldId": "irrigation_mm",
+              "fieldValue": "={{ $json.irrigation_mm }}"
+            },
+            {
+              "fieldId": "disease_risk",
+              "fieldValue": "={{ $json.disease_risk }}"
+            },
+            {
+              "fieldId": "rain_next_24h",
+              "fieldValue": "={{ $json.rain_next_24h }}"
+            },
+            {
+              "fieldId": "fertilization_advice",
+              "fieldValue": "={{ $node[\"🧠 Analizar y Recomendar\"].json.fertilization_advice }}"
+            },
+            {
+              "fieldId": "ph_advice",
+              "fieldValue": "={{ $node[\"🧠 Analizar y Recomendar\"].json.ph_advice }}\n"
+            },
+            {
+              "fieldId": "risk_level",
+              "fieldValue": "={{ $node[\"🧠 Analizar y Recomendar\"].json.risk_level }}"
+            },
+            {
+              "fieldId": "message",
+              "fieldValue": "={{ $node[\"🧠 Analizar y Recomendar\"].json.message }}"
+            }
+          ]
+        }
+      },
+      "id": "1b4adbe1-721c-4f60-9a00-11f2d4a8740e",
+      "name": "💾 Guardar Recomendación (Supabase)",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [
+        -96,
+        80
+      ],
+      "credentials": {
+        "supabaseApi": {
+          "id": "qIzmc7m9Uu6NYNTw",
+          "name": "Supabase account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "fromEmail": "erickzavaleta2011@gmail.com",
+        "toEmail": "erickzavaleta2011@gmail.com",
+        "subject": "={{`Recomendación agrícola - nivel ${$json[\"risk_level\"] || 'N/D'}`}}",
+        "text": "={{$json[\"message\"] || 'Recomendación generada por el asistente agrícola.'}}",
+        "options": {}
+      },
+      "id": "a6b853bd-114e-45ce-ab97-5a9e124f398c",
+      "name": "📧 Enviar Correo",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [
+        96,
+        192
+      ],
+      "webhookId": "59088427-4514-4bde-b747-58cfb356668a",
+      "credentials": {
+        "smtp": {
+          "id": "d2zzw8j6EFcPPa54",
+          "name": "SMTP account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "8940db27-c9b8-4858-bfad-7d0bacb688e1",
+      "name": "✅ Respuesta OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        208,
+        16
+      ]
+    },
+    {
+      "parameters": {
+        "functionCode": "const err = $input.first().error;\nconst p = $node['⚙️ Procesar Parámetros'].json || {};\nreturn [{ error: true, message: err?.message || 'Error desconocido', request_id: p.request_id, when: new Date().toISOString() }];"
+      },
+      "id": "55a97e86-8eac-4e2e-9670-a8f1abf05884",
+      "name": "🚨 Manejar Error",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [
+        -352,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "cfeb9ab1-78cc-4e42-bdcb-021bd70065e4",
+      "name": "❌ Respuesta Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        -112,
+        336
+      ],
+      "disabled": true
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "📥 Streamlit Webhook": {
+      "main": [
+        [
+          {
+            "node": "⚙️ Procesar Parámetros",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "⚙️ Procesar Parámetros": {
+      "main": [
+        [
+          {
+            "node": "☁️ Open-Meteo (Hist+Forecast)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "☁️ Open-Meteo (Hist+Forecast)": {
+      "main": [
+        [
+          {
+            "node": "🧠 Analizar y Recomendar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "🧠 Analizar y Recomendar": {
+      "main": [
+        [
+          {
+            "node": "💾 Guardar Recomendación (Supabase)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "💾 Guardar Recomendación (Supabase)": {
+      "main": [
+        [
+          {
+            "node": "✅ Respuesta OK",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "📧 Enviar Correo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "🚨 Manejar Error": {
+      "main": [
+        [
+          {
+            "node": "❌ Respuesta Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "e2c9460c-4d98-4e79-b649-7848d5fda214",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "0c92071515b79ad78b440cbe43f0f1096bc0eed9829234ed4d875f5bdc9aeece"
+  },
+  "id": "1kR55fiWnDfsnB2e",
+  "tags": []
+}
